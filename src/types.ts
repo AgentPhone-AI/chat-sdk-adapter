@@ -15,18 +15,28 @@ export interface AgentPhoneAdapterConfig {
   userName?: string;
 }
 
+/** Channels a text `agent.message` webhook can arrive on. */
+export type AgentPhoneMessageChannel =
+  | "sms"
+  | "mms"
+  | "imessage"
+  | "rcs"
+  | "whatsapp";
+
 export interface AgentPhoneThreadId {
   /** Your AgentPhone number (E.164 or email for iMessage). */
   agentPhoneNumber: string;
-  /** The external participant's number/address. */
+  /** The external participant's number/address, or a WhatsApp user id (`wa_user:...`). */
   recipientNumber: string;
+  /** Set only for a WhatsApp thread. */
+  channel?: "whatsapp";
 }
 
 // --- Webhook payloads (sent by AgentPhone to your app) ---
 
 export interface AgentPhoneMessageWebhook {
   event: "agent.message";
-  channel: "sms" | "mms" | "imessage";
+  channel: AgentPhoneMessageChannel;
   timestamp: string;
   agentId: string;
   data: {
@@ -72,7 +82,7 @@ export interface AgentPhoneCallEndedWebhook {
 
 export interface AgentPhoneReactionWebhook {
   event: "agent.reaction";
-  channel: "imessage";
+  channel: "imessage" | "whatsapp";
   timestamp: string;
   agentId: string;
   data: {
@@ -134,6 +144,11 @@ export interface AgentPhoneReactionResponse {
   channel: string;
 }
 
+/** The webhook's `data` plus the channel from its envelope. */
+export type AgentPhoneMessageData = AgentPhoneMessageWebhook["data"] & {
+  channel?: AgentPhoneMessageChannel;
+};
+
 export type AgentPhoneRawMessage =
-  | AgentPhoneMessageWebhook["data"]
+  | AgentPhoneMessageData
   | AgentPhoneCallEndedWebhook["data"];

@@ -1,10 +1,14 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { AgentPhoneAdapter } from "../src/adapter";
+import type { AgentPhoneMessageWebhook } from "../src/types";
 import {
   createMockChat,
   inboundSMS,
   inboundMMS,
   inboundIMessage,
+  inboundWhatsApp,
+  inboundWhatsAppReaction,
+  inboundWhatsAppUserId,
   outboundMessage,
   callEnded,
   inboundReaction,
@@ -497,6 +501,343 @@ describe("AgentPhoneAdapter", () => {
       const adapter = new AgentPhoneAdapter(DEFAULT_CONFIG);
       const result = await adapter.fetchMessages("agentphone:+1:+2");
       expect(result.messages).toEqual([]);
+    });
+  });
+
+  describe("WhatsApp", () => {
+    const WA_THREAD = "agentphone:+12125550199:whatsapp:+14155550123";
+    const WA_USER_THREAD =
+      "agentphone:+12125550199:whatsapp:wa_user:US.1234567890123456";
+
+    const sendResponse = {
+      id: "msg_new",
+      status: "sent",
+      channel: "whatsapp",
+      from_number: "+12125550199",
+      to_number: "+14155550123",
+      media_urls: [],
+      reply_to_message_id: null,
+      reply_parent_unresolved: null,
+    };
+
+    async function receiveThenReply(payload: AgentPhoneMessageWebhook) {
+      const adapter = new AgentPhoneAdapter({
+        ...DEFAULT_CONFIG,
+        webhookSecret: undefined,
+      });
+      const mockChat = createMockChat();
+      await adapter.initialize(mockChat);
+
+      const res = await adapter.handleWebhook(
+        new Request("https://example.com/webhook", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        })
+      );
+      expect(res.status).toBe(200);
+
+      const call = vi.mocked(mockChat.processMessage).mock.calls[0]!;
+      const threadId = call[1] as string;
+      const message = call[2] as { threadId: string };
+
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify(sendResponse), { status: 200 })
+        );
+      const sent = await adapter.postMessage(threadId, "On it");
+      const request = JSON.parse(
+        (fetchSpy.mock.calls[0]![1] as RequestInit).body as string
+      ) as Record<string, unknown>;
+      fetchSpy.mockRestore();
+
+      return { adapter, threadId, message, request, sent };
+    }
+
+    describe("thread ids", () => {
+      const adapter = new AgentPhoneAdapter(DEFAULT_CONFIG);
+
+      it("round-trips a WhatsApp thread", () => {
+        const data = {
+          agentPhoneNumber: "+12125550199",
+          recipientNumber: "+14155550123",
+          channel: "whatsapp" as const,
+        };
+        expect(adapter.encodeThreadId(data)).toBe(WA_THREAD);
+        expect(adapter.decodeThreadId(WA_THREAD)).toStrictEqual(data);
+      });
+
+      it("keeps a WhatsApp user id whole", () => {
+        const data = {
+          agentPhoneNumber: "+12125550199",
+          recipientNumber: "wa_user:US.1234567890123456",
+          channel: "whatsapp" as const,
+        };
+        expect(adapter.encodeThreadId(data)).toBe(WA_USER_THREAD);
+        expect(adapter.decodeThreadId(WA_USER_THREAD)).toStrictEqual(data);
+      });
+
+      it("reads a user-id thread made before the channel was in the id", () => {
+        expect(
+          adapter.decodeThreadId(
+            "agentphone:+12125550199:wa_user:US.1234567890123456"
+          )
+        ).toStrictEqual({
+          agentPhoneNumber: "+12125550199",
+          recipientNumber: "wa_user:US.1234567890123456",
+          channel: "whatsapp",
+        });
+      });
+
+      it("leaves SMS and iMessage thread ids as they were", () => {
+        const data = {
+          agentPhoneNumber: "+15559876543",
+          recipientNumber: "+15551234567",
+        };
+        expect(adapter.encodeThreadId(data)).toBe(
+          "agentphone:+15559876543:+15551234567"
+        );
+        expect(
+          adapter.decodeThreadId("agentphone:+15559876543:+15551234567")
+        ).toStrictEqual(data);
+        expect(
+          adapter.decodeThreadId("agentphone:agent@example.com:+15551234567")
+        ).toStrictEqual({
+          agentPhoneNumber: "agent@example.com",
+          recipientNumber: "+15551234567",
+        });
+      });
+
+      it("rejects a WhatsApp thread with nobody on the other side", () => {
+        expect(() =>
+          adapter.decodeThreadId("agentphone:+12125550199:whatsapp:")
+        ).toThrow("Invalid thread ID format");
+      });
+
+      it("reports the channel in fetchThread", async () => {
+        const info = await adapter.fetchThread(WA_THREAD);
+        expect(info.channelId).toBe("agentphone:+12125550199");
+        expect(info.metadata).toStrictEqual({
+          recipientNumber: "+14155550123",
+          agentPhoneNumber: "+12125550199",
+          channel: "whatsapp",
+        });
+      });
+    });
+
+    it("gives an inbound WhatsApp message a WhatsApp thread", async () => {
+      const { threadId, message } = await receiveThenReply(inboundWhatsApp);
+      expect(threadId).toBe(WA_THREAD);
+      expect(message.threadId).toBe(WA_THREAD);
+    });
+
+    it("keeps WhatsApp and SMS from the same person in separate threads", async () => {
+      const sms: AgentPhoneMessageWebhook = {
+        ...inboundWhatsApp,
+        channel: "sms",
+      };
+      const viaWhatsApp = await receiveThenReply(inboundWhatsApp);
+      const viaSms = await receiveThenReply(sms);
+      expect(viaWhatsApp.threadId).toBe(WA_THREAD);
+      expect(viaSms.threadId).toBe("agentphone:+12125550199:+14155550123");
+      expect(viaWhatsApp.request.channel).toBe("whatsapp");
+      expect(viaSms.request.channel).toBeUndefined();
+    });
+
+    it("replies on WhatsApp, from the line the message came in on", async () => {
+      const { request } = await receiveThenReply(inboundWhatsApp);
+      expect(request.channel).toBe("whatsapp");
+      expect(request.to_number).toBe("+14155550123");
+      expect(request.from_number).toBe("+12125550199");
+      expect(request.agent_id).toBe("agent_test123");
+      expect(request.body).toBe("On it");
+    });
+
+    it("replies to a sender without a phone number using the whole id", async () => {
+      const { threadId, request } = await receiveThenReply(
+        inboundWhatsAppUserId
+      );
+      expect(threadId).toBe(WA_USER_THREAD);
+      expect(request.to_number).toBe("wa_user:US.1234567890123456");
+      expect(request.channel).toBe("whatsapp");
+      expect(request.from_number).toBe("+12125550199");
+    });
+
+    it("names no line when the thread does not hold a phone number for it", async () => {
+      const adapter = new AgentPhoneAdapter(DEFAULT_CONFIG);
+      const threadId = await adapter.openDM("wa_user:US.1234567890123456");
+
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify(sendResponse), { status: 200 })
+        );
+      await adapter.postMessage(threadId, "Hello");
+      const request = JSON.parse(
+        (fetchSpy.mock.calls[0]![1] as RequestInit).body as string
+      ) as Record<string, unknown>;
+      fetchSpy.mockRestore();
+
+      expect(request).toStrictEqual({
+        agent_id: "agent_test123",
+        to_number: "wa_user:US.1234567890123456",
+        body: "Hello",
+        channel: "whatsapp",
+      });
+    });
+
+    it("does not name a channel or a line on an SMS reply", async () => {
+      const { request } = await receiveThenReply(inboundSMS);
+      expect(request).toStrictEqual({
+        agent_id: "agent_test123",
+        to_number: "+15551234567",
+        body: "On it",
+      });
+    });
+
+    describe("reactions", () => {
+      async function start() {
+        const adapter = new AgentPhoneAdapter({
+          ...DEFAULT_CONFIG,
+          webhookSecret: undefined,
+        });
+        const mockChat = createMockChat();
+        await adapter.initialize(mockChat);
+
+        const deliver = (payload: unknown) =>
+          adapter.handleWebhook(
+            new Request("https://example.com/webhook", {
+              method: "POST",
+              body: JSON.stringify(payload),
+            })
+          );
+        const reactionThreads = () =>
+          (
+            mockChat.processReaction as ReturnType<typeof vi.fn>
+          ).mock.calls.map((call) => call[0].threadId as string);
+
+        return { deliver, reactionThreads };
+      }
+
+      it("puts a WhatsApp reaction on the thread of its conversation", async () => {
+        const { deliver, reactionThreads } = await start();
+        const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+        await deliver(inboundWhatsApp);
+        const res = await deliver(inboundWhatsAppReaction);
+
+        expect(res.status).toBe(200);
+        expect(reactionThreads()).toStrictEqual([WA_THREAD]);
+        expect(fetchSpy).not.toHaveBeenCalled();
+        fetchSpy.mockRestore();
+      });
+
+      it("looks the number up once when no message was seen on that line", async () => {
+        const { deliver, reactionThreads } = await start();
+        const fetchSpy = vi
+          .spyOn(globalThis, "fetch")
+          .mockImplementation(
+            async () =>
+              new Response(
+                JSON.stringify({ id: "num_wa", phoneNumber: "+12125550199" }),
+                { status: 200 }
+              )
+          );
+
+        await deliver(inboundWhatsAppReaction);
+        await deliver(inboundWhatsAppReaction);
+
+        expect(reactionThreads()).toStrictEqual([WA_THREAD, WA_THREAD]);
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(fetchSpy.mock.calls[0]![0]).toBe(
+          "https://api.agentphone.ai/v1/numbers/num_wa"
+        );
+        fetchSpy.mockRestore();
+      });
+
+      it("falls back to the number id when the lookup fails", async () => {
+        const { deliver, reactionThreads } = await start();
+        const fetchSpy = vi
+          .spyOn(globalThis, "fetch")
+          .mockResolvedValueOnce(new Response("Not found", { status: 404 }));
+
+        const res = await deliver(inboundWhatsAppReaction);
+
+        expect(res.status).toBe(200);
+        expect(reactionThreads()).toStrictEqual([
+          "agentphone:num_wa:whatsapp:+14155550123",
+        ]);
+        fetchSpy.mockRestore();
+      });
+
+      it("falls back to the number id when the lookup throws", async () => {
+        const { deliver, reactionThreads } = await start();
+        const fetchSpy = vi
+          .spyOn(globalThis, "fetch")
+          .mockRejectedValueOnce(new Error("network down"));
+
+        const res = await deliver(inboundWhatsAppReaction);
+
+        expect(res.status).toBe(200);
+        expect(reactionThreads()).toStrictEqual([
+          "agentphone:num_wa:whatsapp:+14155550123",
+        ]);
+        fetchSpy.mockRestore();
+      });
+
+      it("falls back to the number id when the lookup stalls", async () => {
+        const { deliver, reactionThreads } = await start();
+        const timeout = new AbortController();
+        const timeoutSpy = vi
+          .spyOn(AbortSignal, "timeout")
+          .mockReturnValue(timeout.signal);
+        const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+          (_url, init) =>
+            new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () =>
+                reject(init.signal?.reason)
+              );
+            })
+        );
+
+        const delivery = deliver(inboundWhatsAppReaction);
+        await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledOnce());
+        expect(reactionThreads()).toStrictEqual([]);
+        timeout.abort();
+        const res = await delivery;
+
+        expect(res.status).toBe(200);
+        expect(reactionThreads()).toStrictEqual([
+          "agentphone:num_wa:whatsapp:+14155550123",
+        ]);
+        expect(timeoutSpy.mock.calls[0]![0]).toBeLessThan(5000);
+        fetchSpy.mockRestore();
+        timeoutSpy.mockRestore();
+      });
+
+      it("leaves the thread id of an iMessage reaction as it was", async () => {
+        const { deliver, reactionThreads } = await start();
+        const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+        await deliver(inboundReaction);
+
+        expect(reactionThreads()).toStrictEqual([
+          "agentphone:num_xyz:+15551234567",
+        ]);
+        expect(fetchSpy).not.toHaveBeenCalled();
+        fetchSpy.mockRestore();
+      });
+    });
+
+    it("files the sent message under the same WhatsApp thread", async () => {
+      const { adapter, threadId, sent } =
+        await receiveThenReply(inboundWhatsApp);
+      expect(sent.threadId).toBe(threadId);
+      const reparsed = adapter.parseMessage(
+        sent.raw as AgentPhoneMessageWebhook["data"]
+      );
+      expect(reparsed.threadId).toBe(threadId);
+      expect(reparsed.author.isMe).toBe(true);
     });
   });
 });

@@ -112,6 +112,60 @@ export const inboundIMessage: AgentPhoneMessageWebhook = {
   ],
 };
 
+// Shapes follow the WhatsApp section of the webhook guide:
+// https://docs.agentphone.ai/documentation/guides/webhooks#whatsapp
+export const inboundWhatsApp: AgentPhoneMessageWebhook = {
+  event: "agent.message",
+  channel: "whatsapp",
+  timestamp: "2026-12-01T10:03:00Z",
+  agentId: "agent_test123",
+  data: {
+    messageId: "msg_wa_001",
+    conversationId: "conv_wa",
+    numberId: "num_wa",
+    from: "+14155550123",
+    to: "+12125550199",
+    contact: null,
+    message: "Hello from WhatsApp",
+    mediaUrl: null,
+    mediaUrls: [],
+    direction: "inbound",
+    receivedAt: "2026-12-01T10:03:00Z",
+  },
+  conversationState: null,
+  recentHistory: [],
+};
+
+// A sender whose phone number WhatsApp does not share with the business.
+export const inboundWhatsAppUserId: AgentPhoneMessageWebhook = {
+  ...inboundWhatsApp,
+  data: {
+    ...inboundWhatsApp.data,
+    messageId: "msg_wa_002",
+    from: "wa_user:US.1234567890123456",
+    message: "Hi, is this still available?",
+  },
+};
+
+export const inboundWhatsAppReaction: AgentPhoneReactionWebhook = {
+  event: "agent.reaction",
+  channel: "whatsapp",
+  timestamp: "2026-12-01T10:05:00Z",
+  agentId: "agent_test123",
+  data: {
+    conversationId: "conv_wa",
+    numberId: "num_wa",
+    reactionType: "\u{1F44D}",
+    fromNumber: "+14155550123",
+    direction: "inbound",
+    messageId: "msg_wa_out_1",
+    messageBody: "On it",
+    messageMediaUrl: null,
+    messageMediaUrls: [],
+    createdAt: "2026-12-01T10:05:00Z",
+  },
+};
+
 export const outboundMessage: AgentPhoneMessageWebhook = {
   event: "agent.message",
   channel: "sms",
