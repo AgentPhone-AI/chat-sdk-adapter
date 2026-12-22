@@ -785,6 +785,36 @@ describe("AgentPhoneAdapter", () => {
         fetchSpy.mockRestore();
       });
 
+      it("falls back to the number id when the lookup stalls", async () => {
+        const { deliver, reactionThreads } = await start();
+        const timeout = new AbortController();
+        const timeoutSpy = vi
+          .spyOn(AbortSignal, "timeout")
+          .mockReturnValue(timeout.signal);
+        const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+          (_url, init) =>
+            new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () =>
+                reject(init.signal?.reason)
+              );
+            })
+        );
+
+        const delivery = deliver(inboundWhatsAppReaction);
+        await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledOnce());
+        expect(reactionThreads()).toStrictEqual([]);
+        timeout.abort();
+        const res = await delivery;
+
+        expect(res.status).toBe(200);
+        expect(reactionThreads()).toStrictEqual([
+          "agentphone:num_wa:whatsapp:+14155550123",
+        ]);
+        expect(timeoutSpy.mock.calls[0]![0]).toBeLessThan(5000);
+        fetchSpy.mockRestore();
+        timeoutSpy.mockRestore();
+      });
+
       it("leaves the thread id of an iMessage reaction as it was", async () => {
         const { deliver, reactionThreads } = await start();
         const fetchSpy = vi.spyOn(globalThis, "fetch");

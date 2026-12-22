@@ -42,6 +42,8 @@ const WHATSAPP_THREAD_PREFIX = "whatsapp:";
 const WHATSAPP_USER_ID_PREFIX = "wa_user:";
 const E164_PATTERN = /^\+[1-9]\d{6,14}$/;
 const TIMESTAMP_MAX_AGE_SECONDS = 300;
+// A reaction webhook is attempted once and must be answered within five seconds.
+const NUMBER_LOOKUP_TIMEOUT_MS = 2000;
 
 export class AgentPhoneAdapter
   implements Adapter<AgentPhoneThreadId, AgentPhoneRawMessage>
@@ -300,7 +302,8 @@ export class AgentPhoneAdapter
 
     try {
       const response = await this.apiFetch(
-        `/v1/numbers/${encodeURIComponent(numberId)}`
+        `/v1/numbers/${encodeURIComponent(numberId)}`,
+        { signal: AbortSignal.timeout(NUMBER_LOOKUP_TIMEOUT_MS) }
       );
       if (!response.ok) return undefined;
 

@@ -82,7 +82,7 @@ await adapter.addReaction(threadId, messageId, "love");
 
 Inbound WhatsApp messages arrive as ordinary `agent.message` events and reach your handlers like any other message. A reply posted to that thread goes back on WhatsApp, from the number the message came in on. A sender whose phone number WhatsApp does not share (a `wa_user:...` id) is answered with the full id.
 
-A WhatsApp thread has its own id, `agentphone:<your number>:whatsapp:<their number or user id>`, so it stays apart from an SMS thread with the same person. A reaction on WhatsApp is routed to that same thread.
+A WhatsApp thread has its own id, `agentphone:<your number>:whatsapp:<their number or user id>`, so it stays apart from an SMS thread with the same person. A reaction on WhatsApp is routed to that same thread when the adapter knows the line's number, from an earlier message or a lookup. If the lookup fails or takes longer than two seconds, the reaction goes to `agentphone:<number id>:whatsapp:<their number or user id>` instead.
 
 Not covered yet: templates for messages outside WhatsApp's 24-hour window, buttons, list menus and link buttons.
 
