@@ -147,6 +147,25 @@ export const inboundWhatsAppUserId: AgentPhoneMessageWebhook = {
   },
 };
 
+export const inboundWhatsAppReaction: AgentPhoneReactionWebhook = {
+  event: "agent.reaction",
+  channel: "whatsapp",
+  timestamp: "2026-12-01T10:05:00Z",
+  agentId: "agent_test123",
+  data: {
+    conversationId: "conv_wa",
+    numberId: "num_wa",
+    reactionType: "\u{1F44D}",
+    fromNumber: "+14155550123",
+    direction: "inbound",
+    messageId: "msg_wa_out_1",
+    messageBody: "On it",
+    messageMediaUrl: null,
+    messageMediaUrls: [],
+    createdAt: "2026-12-01T10:05:00Z",
+  },
+};
+
 export const outboundMessage: AgentPhoneMessageWebhook = {
   event: "agent.message",
   channel: "sms",

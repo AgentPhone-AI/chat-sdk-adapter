@@ -15,10 +15,7 @@ export interface AgentPhoneAdapterConfig {
   userName?: string;
 }
 
-/**
- * Channels a text `agent.message` webhook can arrive on. A live voice turn
- * uses the same event with `voice`; this adapter does not answer those.
- */
+/** Channels a text `agent.message` webhook can arrive on. */
 export type AgentPhoneMessageChannel =
   | "sms"
   | "mms"
@@ -29,12 +26,9 @@ export type AgentPhoneMessageChannel =
 export interface AgentPhoneThreadId {
   /** Your AgentPhone number (E.164 or email for iMessage). */
   agentPhoneNumber: string;
-  /**
-   * The external participant's number/address. On WhatsApp this can be a
-   * user id such as `wa_user:US.1234567890123456` instead of a phone number.
-   */
+  /** The external participant's number/address, or a WhatsApp user id (`wa_user:...`). */
   recipientNumber: string;
-  /** Set only for a WhatsApp thread, so that a reply leaves on WhatsApp. */
+  /** Set only for a WhatsApp thread. */
   channel?: "whatsapp";
 }
 
@@ -150,12 +144,7 @@ export interface AgentPhoneReactionResponse {
   channel: string;
 }
 
-/**
- * A message as the adapter keeps it: the webhook's `data`, plus the channel
- * from the webhook envelope. The channel is not part of `data` on the wire,
- * so the adapter copies it in. Without it a stored message could not tell a
- * WhatsApp thread from an SMS thread on the same number.
- */
+/** The webhook's `data` plus the channel from its envelope. */
 export type AgentPhoneMessageData = AgentPhoneMessageWebhook["data"] & {
   channel?: AgentPhoneMessageChannel;
 };

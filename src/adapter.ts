@@ -36,9 +36,7 @@ import type {
 
 const DEFAULT_API_URL = "https://api.agentphone.ai";
 const SMS_MAX_LENGTH = 1600;
-// The agent's number never holds a colon, but the other side can: a WhatsApp
-// sender without a phone number arrives as `wa_user:US.1234567890123456`.
-// So the first part stops at the first colon and the rest is kept whole.
+// The other side can hold colons (`wa_user:US.123`), so only the first part stops at one.
 const THREAD_ID_PATTERN = /^agentphone:([^:]+):(.+)$/;
 const WHATSAPP_THREAD_PREFIX = "whatsapp:";
 const WHATSAPP_USER_ID_PREFIX = "wa_user:";
@@ -56,6 +54,7 @@ export class AgentPhoneAdapter
   private readonly apiUrl: string;
   private readonly logger: Logger;
   private readonly formatConverter = new AgentPhoneFormatConverter();
+  private readonly agentNumbers = new Map<string, string>();
 
   private chat: ChatInstance | null = null;
   private readonly _userName: string;
@@ -173,13 +172,16 @@ export class AgentPhoneAdapter
       return new Response("OK", { status: 200 });
     }
 
+    if (data.numberId) {
+      this.agentNumbers.set(data.numberId, data.to);
+    }
+
     const threadId = this.encodeThreadId({
       agentPhoneNumber: data.to,
       recipientNumber: data.from,
       ...whatsappThread(body.channel),
     });
 
-    // `data` does not say which channel it came in on, the envelope does.
     const message = this.parseMessage({ ...data, channel: body.channel });
     this.chat!.processMessage(this, threadId, message, options);
 
@@ -234,12 +236,16 @@ export class AgentPhoneAdapter
     return new Response("OK", { status: 200 });
   }
 
-  private handleReactionWebhook(body: AgentPhoneReactionWebhook): Response {
+  private async handleReactionWebhook(
+    body: AgentPhoneReactionWebhook
+  ): Promise<Response> {
     const { data } = body;
 
     if (data.direction !== "inbound") {
       return new Response("OK", { status: 200 });
     }
+
+    const threadId = await this.reactionThreadId(body);
 
     const emojiValue = {
       name: data.reactionType,
@@ -253,7 +259,7 @@ export class AgentPhoneAdapter
       emoji: emojiValue,
       rawEmoji: data.reactionType,
       messageId: data.messageId,
-      threadId: `agentphone:${data.numberId ?? "unknown"}:${data.fromNumber}`,
+      threadId,
       user: {
         fullName: data.fromNumber,
         userId: data.fromNumber,
@@ -265,6 +271,51 @@ export class AgentPhoneAdapter
     });
 
     return new Response("OK", { status: 200 });
+  }
+
+  private async reactionThreadId(
+    body: AgentPhoneReactionWebhook
+  ): Promise<string> {
+    const { numberId, fromNumber } = body.data;
+
+    if (body.channel !== "whatsapp") {
+      return `agentphone:${numberId ?? "unknown"}:${fromNumber}`;
+    }
+
+    const agentNumber = await this.agentNumberFor(numberId);
+    return this.encodeThreadId({
+      agentPhoneNumber: agentNumber ?? numberId ?? "unknown",
+      recipientNumber: fromNumber,
+      channel: "whatsapp",
+    });
+  }
+
+  private async agentNumberFor(
+    numberId: string | null
+  ): Promise<string | undefined> {
+    if (!numberId) return undefined;
+
+    const known = this.agentNumbers.get(numberId);
+    if (known) return known;
+
+    try {
+      const response = await this.apiFetch(
+        `/v1/numbers/${encodeURIComponent(numberId)}`
+      );
+      if (!response.ok) return undefined;
+
+      const { phoneNumber } = (await response.json()) as {
+        phoneNumber?: string;
+      };
+      if (phoneNumber) this.agentNumbers.set(numberId, phoneNumber);
+      return phoneNumber;
+    } catch (error) {
+      this.logger.warn("Could not look up the number for a reaction", {
+        numberId,
+        error,
+      });
+      return undefined;
+    }
   }
 
   async postMessage(
@@ -282,12 +333,8 @@ export class AgentPhoneAdapter
     };
 
     if (channel === "whatsapp") {
-      // Without `channel` the API uses the number's default transport, and on
-      // a number that has both WhatsApp and an SMS provider that need not be
-      // WhatsApp. A `wa_user:` id is refused on every other channel.
+      // The API's default transport and number need not be the WhatsApp ones.
       requestBody.channel = "whatsapp";
-      // Answer from the line the message came in on. `agent_id` alone lets
-      // the API choose among the agent's numbers.
       if (E164_PATTERN.test(agentPhoneNumber)) {
         requestBody.from_number = agentPhoneNumber;
       }
@@ -431,13 +478,7 @@ export class AgentPhoneAdapter
     };
   }
 
-  /**
-   * SMS, MMS and iMessage threads keep the id they always had:
-   * `agentphone:<your number>:<their number>`. A WhatsApp thread carries the
-   * channel, `agentphone:<your number>:whatsapp:<their number or user id>`,
-   * because the same two numbers can also be talking by SMS and a reply has
-   * to go back the way the message came.
-   */
+  /** A WhatsApp thread carries its channel: `agentphone:<number>:whatsapp:<recipient>`. */
   encodeThreadId(data: AgentPhoneThreadId): string {
     const recipient =
       data.channel === "whatsapp"
@@ -459,8 +500,7 @@ export class AgentPhoneAdapter
         `Invalid thread ID format: ${threadId}. Expected agentphone:<number>:<number> or agentphone:<number>:whatsapp:<number or user id>`
       );
     }
-    // A `wa_user:` id exists only on WhatsApp, so a thread id made before the
-    // channel was part of it is still read as a WhatsApp thread.
+    // A `wa_user:` id exists only on WhatsApp.
     if (
       rest !== recipientNumber ||
       recipientNumber.startsWith(WHATSAPP_USER_ID_PREFIX)
