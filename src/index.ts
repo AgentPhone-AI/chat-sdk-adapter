@@ -7,6 +7,8 @@ export type {
   AgentPhoneCallEndedWebhook,
   AgentPhoneContact,
   AgentPhoneHistoryEntry,
+  AgentPhoneMessageChannel,
+  AgentPhoneMessageData,
   AgentPhoneMessageWebhook,
   AgentPhoneRawMessage,
   AgentPhoneReactionResponse,

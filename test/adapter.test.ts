@@ -1,10 +1,13 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { AgentPhoneAdapter } from "../src/adapter";
+import type { AgentPhoneMessageWebhook } from "../src/types";
 import {
   createMockChat,
   inboundSMS,
   inboundMMS,
   inboundIMessage,
+  inboundWhatsApp,
+  inboundWhatsAppUserId,
   outboundMessage,
   callEnded,
   inboundReaction,
@@ -497,6 +500,214 @@ describe("AgentPhoneAdapter", () => {
       const adapter = new AgentPhoneAdapter(DEFAULT_CONFIG);
       const result = await adapter.fetchMessages("agentphone:+1:+2");
       expect(result.messages).toEqual([]);
+    });
+  });
+
+  describe("WhatsApp", () => {
+    const WA_THREAD = "agentphone:+12125550199:whatsapp:+14155550123";
+    const WA_USER_THREAD =
+      "agentphone:+12125550199:whatsapp:wa_user:US.1234567890123456";
+
+    const sendResponse = {
+      id: "msg_new",
+      status: "sent",
+      channel: "whatsapp",
+      from_number: "+12125550199",
+      to_number: "+14155550123",
+      media_urls: [],
+      reply_to_message_id: null,
+      reply_parent_unresolved: null,
+    };
+
+    // Deliver a webhook, then answer on the thread the adapter handed to Chat
+    // SDK, as a bot does. Returns that thread id and the body of the request
+    // the adapter made to POST /v1/messages.
+    async function receiveThenReply(payload: AgentPhoneMessageWebhook) {
+      const adapter = new AgentPhoneAdapter({
+        ...DEFAULT_CONFIG,
+        webhookSecret: undefined,
+      });
+      const mockChat = createMockChat();
+      await adapter.initialize(mockChat);
+
+      const res = await adapter.handleWebhook(
+        new Request("https://example.com/webhook", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        })
+      );
+      expect(res.status).toBe(200);
+
+      const call = vi.mocked(mockChat.processMessage).mock.calls[0]!;
+      const threadId = call[1] as string;
+      const message = call[2] as { threadId: string };
+
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify(sendResponse), { status: 200 })
+        );
+      const sent = await adapter.postMessage(threadId, "On it");
+      const request = JSON.parse(
+        (fetchSpy.mock.calls[0]![1] as RequestInit).body as string
+      ) as Record<string, unknown>;
+      fetchSpy.mockRestore();
+
+      return { adapter, threadId, message, request, sent };
+    }
+
+    describe("thread ids", () => {
+      const adapter = new AgentPhoneAdapter(DEFAULT_CONFIG);
+
+      it("round-trips a WhatsApp thread", () => {
+        const data = {
+          agentPhoneNumber: "+12125550199",
+          recipientNumber: "+14155550123",
+          channel: "whatsapp" as const,
+        };
+        expect(adapter.encodeThreadId(data)).toBe(WA_THREAD);
+        expect(adapter.decodeThreadId(WA_THREAD)).toStrictEqual(data);
+      });
+
+      it("keeps a WhatsApp user id whole", () => {
+        const data = {
+          agentPhoneNumber: "+12125550199",
+          recipientNumber: "wa_user:US.1234567890123456",
+          channel: "whatsapp" as const,
+        };
+        expect(adapter.encodeThreadId(data)).toBe(WA_USER_THREAD);
+        expect(adapter.decodeThreadId(WA_USER_THREAD)).toStrictEqual(data);
+      });
+
+      it("reads a user-id thread made before the channel was in the id", () => {
+        expect(
+          adapter.decodeThreadId(
+            "agentphone:+12125550199:wa_user:US.1234567890123456"
+          )
+        ).toStrictEqual({
+          agentPhoneNumber: "+12125550199",
+          recipientNumber: "wa_user:US.1234567890123456",
+          channel: "whatsapp",
+        });
+      });
+
+      it("leaves SMS and iMessage thread ids as they were", () => {
+        const data = {
+          agentPhoneNumber: "+15559876543",
+          recipientNumber: "+15551234567",
+        };
+        expect(adapter.encodeThreadId(data)).toBe(
+          "agentphone:+15559876543:+15551234567"
+        );
+        expect(
+          adapter.decodeThreadId("agentphone:+15559876543:+15551234567")
+        ).toStrictEqual(data);
+        expect(
+          adapter.decodeThreadId("agentphone:agent@example.com:+15551234567")
+        ).toStrictEqual({
+          agentPhoneNumber: "agent@example.com",
+          recipientNumber: "+15551234567",
+        });
+      });
+
+      it("rejects a WhatsApp thread with nobody on the other side", () => {
+        expect(() =>
+          adapter.decodeThreadId("agentphone:+12125550199:whatsapp:")
+        ).toThrow("Invalid thread ID format");
+      });
+
+      it("reports the channel in fetchThread", async () => {
+        const info = await adapter.fetchThread(WA_THREAD);
+        expect(info.channelId).toBe("agentphone:+12125550199");
+        expect(info.metadata).toStrictEqual({
+          recipientNumber: "+14155550123",
+          agentPhoneNumber: "+12125550199",
+          channel: "whatsapp",
+        });
+      });
+    });
+
+    it("gives an inbound WhatsApp message a WhatsApp thread", async () => {
+      const { threadId, message } = await receiveThenReply(inboundWhatsApp);
+      expect(threadId).toBe(WA_THREAD);
+      expect(message.threadId).toBe(WA_THREAD);
+    });
+
+    it("keeps WhatsApp and SMS from the same person in separate threads", async () => {
+      const sms: AgentPhoneMessageWebhook = {
+        ...inboundWhatsApp,
+        channel: "sms",
+      };
+      const viaWhatsApp = await receiveThenReply(inboundWhatsApp);
+      const viaSms = await receiveThenReply(sms);
+      expect(viaWhatsApp.threadId).toBe(WA_THREAD);
+      expect(viaSms.threadId).toBe("agentphone:+12125550199:+14155550123");
+      expect(viaWhatsApp.request.channel).toBe("whatsapp");
+      expect(viaSms.request.channel).toBeUndefined();
+    });
+
+    it("replies on WhatsApp, from the line the message came in on", async () => {
+      const { request } = await receiveThenReply(inboundWhatsApp);
+      expect(request.channel).toBe("whatsapp");
+      expect(request.to_number).toBe("+14155550123");
+      expect(request.from_number).toBe("+12125550199");
+      expect(request.agent_id).toBe("agent_test123");
+      expect(request.body).toBe("On it");
+    });
+
+    it("replies to a sender without a phone number using the whole id", async () => {
+      const { threadId, request } = await receiveThenReply(
+        inboundWhatsAppUserId
+      );
+      expect(threadId).toBe(WA_USER_THREAD);
+      expect(request.to_number).toBe("wa_user:US.1234567890123456");
+      expect(request.channel).toBe("whatsapp");
+      expect(request.from_number).toBe("+12125550199");
+    });
+
+    it("names no line when the thread does not hold a phone number for it", async () => {
+      // openDM builds the thread from the agent id, which is not a number the
+      // API would accept as from_number.
+      const adapter = new AgentPhoneAdapter(DEFAULT_CONFIG);
+      const threadId = await adapter.openDM("wa_user:US.1234567890123456");
+
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify(sendResponse), { status: 200 })
+        );
+      await adapter.postMessage(threadId, "Hello");
+      const request = JSON.parse(
+        (fetchSpy.mock.calls[0]![1] as RequestInit).body as string
+      ) as Record<string, unknown>;
+      fetchSpy.mockRestore();
+
+      expect(request).toStrictEqual({
+        agent_id: "agent_test123",
+        to_number: "wa_user:US.1234567890123456",
+        body: "Hello",
+        channel: "whatsapp",
+      });
+    });
+
+    it("does not name a channel or a line on an SMS reply", async () => {
+      const { request } = await receiveThenReply(inboundSMS);
+      expect(request).toStrictEqual({
+        agent_id: "agent_test123",
+        to_number: "+15551234567",
+        body: "On it",
+      });
+    });
+
+    it("files the sent message under the same WhatsApp thread", async () => {
+      const { adapter, threadId, sent } =
+        await receiveThenReply(inboundWhatsApp);
+      expect(sent.threadId).toBe(threadId);
+      const reparsed = adapter.parseMessage(
+        sent.raw as AgentPhoneMessageWebhook["data"]
+      );
+      expect(reparsed.threadId).toBe(threadId);
+      expect(reparsed.author.isMe).toBe(true);
     });
   });
 });

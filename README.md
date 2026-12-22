@@ -56,7 +56,7 @@ app.post("/webhook/agentphone", (req) => chat.webhooks.agentphone(req));
 
 The adapter handles three webhook event types from AgentPhone:
 
-- **`agent.message`** — Inbound SMS, MMS, or iMessage. Routed to `onNewMention`.
+- **`agent.message`** — Inbound SMS, MMS, iMessage, or WhatsApp. Routed to `onNewMention`.
 - **`agent.call_ended`** — Voice call completed with full transcript and summary. Routed to `onNewMention` as a message containing the transcript.
 - **`agent.reaction`** — iMessage tapback reaction (love, like, laugh, etc.). Routed to `onReaction`.
 
@@ -77,6 +77,14 @@ await adapter.addReaction(threadId, messageId, "love");
 // Supported: love, like, dislike, laugh, emphasize, question
 // Custom emoji also supported on newer devices: "🔥", "😂", etc.
 ```
+
+## WhatsApp (beta)
+
+Inbound WhatsApp messages arrive as ordinary `agent.message` events and reach your handlers like any other message. A reply posted to that thread goes back on WhatsApp, from the number the message came in on. A sender whose phone number WhatsApp does not share (a `wa_user:...` id) is answered with the full id.
+
+A WhatsApp thread has its own id, `agentphone:<your number>:whatsapp:<their number or user id>`, so it stays apart from an SMS thread with the same person.
+
+Not covered yet: templates for messages outside WhatsApp's 24-hour window, buttons, list menus and link buttons.
 
 ## Links
 

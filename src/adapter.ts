@@ -23,6 +23,8 @@ import { AgentPhoneFormatConverter } from "./format-converter";
 import type {
   AgentPhoneAdapterConfig,
   AgentPhoneCallEndedWebhook,
+  AgentPhoneMessageChannel,
+  AgentPhoneMessageData,
   AgentPhoneMessageWebhook,
   AgentPhoneRawMessage,
   AgentPhoneReactionResponse,
@@ -34,7 +36,13 @@ import type {
 
 const DEFAULT_API_URL = "https://api.agentphone.ai";
 const SMS_MAX_LENGTH = 1600;
-const THREAD_ID_PATTERN = /^agentphone:(.+):(.+)$/;
+// The agent's number never holds a colon, but the other side can: a WhatsApp
+// sender without a phone number arrives as `wa_user:US.1234567890123456`.
+// So the first part stops at the first colon and the rest is kept whole.
+const THREAD_ID_PATTERN = /^agentphone:([^:]+):(.+)$/;
+const WHATSAPP_THREAD_PREFIX = "whatsapp:";
+const WHATSAPP_USER_ID_PREFIX = "wa_user:";
+const E164_PATTERN = /^\+[1-9]\d{6,14}$/;
 const TIMESTAMP_MAX_AGE_SECONDS = 300;
 
 export class AgentPhoneAdapter
@@ -168,9 +176,11 @@ export class AgentPhoneAdapter
     const threadId = this.encodeThreadId({
       agentPhoneNumber: data.to,
       recipientNumber: data.from,
+      ...whatsappThread(body.channel),
     });
 
-    const message = this.parseMessage(data);
+    // `data` does not say which channel it came in on, the envelope does.
+    const message = this.parseMessage({ ...data, channel: body.channel });
     this.chat!.processMessage(this, threadId, message, options);
 
     return new Response("OK", { status: 200 });
@@ -261,7 +271,8 @@ export class AgentPhoneAdapter
     threadId: string,
     message: AdapterPostableMessage
   ): Promise<RawMessage<AgentPhoneRawMessage>> {
-    const { recipientNumber } = this.decodeThreadId(threadId);
+    const { agentPhoneNumber, recipientNumber, channel } =
+      this.decodeThreadId(threadId);
     const text = this.formatConverter.renderPostable(message);
 
     const requestBody: Record<string, unknown> = {
@@ -269,6 +280,18 @@ export class AgentPhoneAdapter
       to_number: recipientNumber,
       body: text.slice(0, SMS_MAX_LENGTH),
     };
+
+    if (channel === "whatsapp") {
+      // Without `channel` the API uses the number's default transport, and on
+      // a number that has both WhatsApp and an SMS provider that need not be
+      // WhatsApp. A `wa_user:` id is refused on every other channel.
+      requestBody.channel = "whatsapp";
+      // Answer from the line the message came in on. `agent_id` alone lets
+      // the API choose among the agent's numbers.
+      if (E164_PATTERN.test(agentPhoneNumber)) {
+        requestBody.from_number = agentPhoneNumber;
+      }
+    }
 
     const mediaUrls: string[] = [];
     if (typeof message === "object" && message !== null && "attachments" in message) {
@@ -313,6 +336,7 @@ export class AgentPhoneAdapter
         mediaUrls: result.media_urls,
         direction: "outbound",
         receivedAt: new Date().toISOString(),
+        ...(channel ? { channel } : {}),
       },
     };
   }
@@ -349,9 +373,7 @@ export class AgentPhoneAdapter
     throw new NotImplementedError("agentphone", "removeReaction");
   }
 
-  parseMessage(
-    raw: AgentPhoneMessageWebhook["data"]
-  ): Message<AgentPhoneRawMessage> {
+  parseMessage(raw: AgentPhoneMessageData): Message<AgentPhoneRawMessage> {
     const isMe = raw.direction === "outbound";
 
     const attachments: Attachment[] = (raw.mediaUrls ?? []).map((url) => ({
@@ -362,6 +384,7 @@ export class AgentPhoneAdapter
     const threadId = this.encodeThreadId({
       agentPhoneNumber: isMe ? raw.from : raw.to,
       recipientNumber: isMe ? raw.to : raw.from,
+      ...whatsappThread(raw.channel),
     });
 
     return new Message<AgentPhoneRawMessage>({
@@ -394,7 +417,7 @@ export class AgentPhoneAdapter
   }
 
   async fetchThread(threadId: string): Promise<ThreadInfo> {
-    const { recipientNumber, agentPhoneNumber } =
+    const { recipientNumber, agentPhoneNumber, channel } =
       this.decodeThreadId(threadId);
     return {
       id: threadId,
@@ -403,23 +426,46 @@ export class AgentPhoneAdapter
       metadata: {
         recipientNumber,
         agentPhoneNumber,
+        ...(channel ? { channel } : {}),
       },
     };
   }
 
+  /**
+   * SMS, MMS and iMessage threads keep the id they always had:
+   * `agentphone:<your number>:<their number>`. A WhatsApp thread carries the
+   * channel, `agentphone:<your number>:whatsapp:<their number or user id>`,
+   * because the same two numbers can also be talking by SMS and a reply has
+   * to go back the way the message came.
+   */
   encodeThreadId(data: AgentPhoneThreadId): string {
-    return `agentphone:${data.agentPhoneNumber}:${data.recipientNumber}`;
+    const recipient =
+      data.channel === "whatsapp"
+        ? `${WHATSAPP_THREAD_PREFIX}${data.recipientNumber}`
+        : data.recipientNumber;
+    return `agentphone:${data.agentPhoneNumber}:${recipient}`;
   }
 
   decodeThreadId(threadId: string): AgentPhoneThreadId {
     const match = THREAD_ID_PATTERN.exec(threadId);
     const agentPhoneNumber = match?.[1];
-    const recipientNumber = match?.[2];
+    const rest = match?.[2];
+    const recipientNumber = rest?.startsWith(WHATSAPP_THREAD_PREFIX)
+      ? rest.slice(WHATSAPP_THREAD_PREFIX.length)
+      : rest;
     if (!(agentPhoneNumber && recipientNumber)) {
       throw new ValidationError(
         "agentphone",
-        `Invalid thread ID format: ${threadId}. Expected agentphone:<number>:<number>`
+        `Invalid thread ID format: ${threadId}. Expected agentphone:<number>:<number> or agentphone:<number>:whatsapp:<number or user id>`
       );
+    }
+    // A `wa_user:` id exists only on WhatsApp, so a thread id made before the
+    // channel was part of it is still read as a WhatsApp thread.
+    if (
+      rest !== recipientNumber ||
+      recipientNumber.startsWith(WHATSAPP_USER_ID_PREFIX)
+    ) {
+      return { agentPhoneNumber, recipientNumber, channel: "whatsapp" };
     }
     return { agentPhoneNumber, recipientNumber };
   }
@@ -526,6 +572,12 @@ export class AgentPhoneAdapter
       return false;
     }
   }
+}
+
+function whatsappThread(
+  channel: AgentPhoneMessageChannel | undefined
+): { channel?: "whatsapp" } {
+  return channel === "whatsapp" ? { channel: "whatsapp" } : {};
 }
 
 function arrayBufferToHex(buffer: ArrayBuffer): string {
