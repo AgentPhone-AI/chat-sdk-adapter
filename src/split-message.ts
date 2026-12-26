@@ -1,5 +1,5 @@
 const SMS_MAX_LENGTH = 1600;
-const SEPARATORS = ["\n\n", "\n", " "];
+const SEPARATORS = ["\r\n\r\n", "\n\n", "\r\n", "\n", " "];
 const graphemes = new Intl.Segmenter();
 
 // Break at a paragraph or line where possible, then at a space, and only cut
