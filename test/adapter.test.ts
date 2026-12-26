@@ -380,6 +380,76 @@ describe("AgentPhoneAdapter", () => {
       vi.restoreAllMocks();
     });
 
+    describe("with text over the 1600-character limit", () => {
+      const THREAD = "agentphone:+15559876543:+15551234567";
+
+      async function post(message: Parameters<AgentPhoneAdapter["postMessage"]>[1]) {
+        const sent: Record<string, unknown>[] = [];
+        const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+          const body = JSON.parse((init as RequestInit).body as string);
+          sent.push(body);
+          return new Response(
+            JSON.stringify({
+              id: `msg_${sent.length}`,
+              status: "sent",
+              channel: "sms",
+              from_number: "+15559876543",
+              to_number: "+15551234567",
+              media_urls: body.media_url ? [body.media_url] : [],
+              reply_to_message_id: null,
+              reply_parent_unresolved: null,
+            }),
+            { status: 200 }
+          );
+        });
+        try {
+          const result = await new AgentPhoneAdapter(DEFAULT_CONFIG).postMessage(THREAD, message);
+          return { result, sent, bodies: sent.map((b) => b.body as string) };
+        } finally {
+          spy.mockRestore();
+        }
+      }
+
+      it("sends everything, in order, without breaking words", async () => {
+        const words = Array.from({ length: 700 }, (_, i) => `word${i}`);
+        const { result, bodies } = await post(words.join(" "));
+
+        expect(bodies.length).toBeGreaterThan(1);
+        expect(bodies.every((b) => b.length <= 1600)).toBe(true);
+        expect(bodies.join(" ").split(" ")).toEqual(words);
+        expect(result.id).toBe(`msg_${bodies.length}`);
+      });
+
+      it("breaks between paragraphs when it can", async () => {
+        const first = "a ".repeat(600).trim();
+        const second = "b ".repeat(600).trim();
+        const { bodies } = await post(`${first}\n\n${second}`);
+        expect(bodies).toEqual([first, second]);
+      });
+
+      it("does not cut an emoji in half", async () => {
+        const text = `a${"😀".repeat(1000)}`;
+        const { bodies } = await post(text);
+        expect(bodies.join("")).toBe(text);
+        // encodeURIComponent throws on half an emoji.
+        expect(() => bodies.map(encodeURIComponent)).not.toThrow();
+      });
+
+      it("still sends exactly 1600 characters as one message", async () => {
+        const { bodies } = await post("a".repeat(1600));
+        expect(bodies).toEqual(["a".repeat(1600)]);
+      });
+
+      it("attaches media once, to the first part", async () => {
+        const { result, sent } = await post({
+          raw: "a".repeat(2000),
+          attachments: [{ type: "image", url: "https://example.com/a.png" }],
+        });
+        expect(sent.map((b) => b.media_url)).toEqual(["https://example.com/a.png", undefined]);
+        expect(result.raw).toMatchObject({ mediaUrls: ["https://example.com/a.png"] });
+      });
+    });
+
     it("throws on rate limit", async () => {
       const adapter = new AgentPhoneAdapter(DEFAULT_CONFIG);
 
