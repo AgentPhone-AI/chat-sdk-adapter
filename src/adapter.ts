@@ -20,6 +20,7 @@ import type {
 import { ConsoleLogger, Message, NotImplementedError } from "chat";
 import { ADAPTER_NAME, ADAPTER_VERSION, USER_AGENT } from "./attribution";
 import { AgentPhoneFormatConverter } from "./format-converter";
+import { splitMessage } from "./split-message";
 import type {
   AgentPhoneAdapterConfig,
   AgentPhoneCallEndedWebhook,
@@ -33,7 +34,6 @@ import type {
 } from "./types";
 
 const DEFAULT_API_URL = "https://api.agentphone.ai";
-const SMS_MAX_LENGTH = 1600;
 const THREAD_ID_PATTERN = /^agentphone:(.+):(.+)$/;
 const TIMESTAMP_MAX_AGE_SECONDS = 300;
 
@@ -264,12 +264,6 @@ export class AgentPhoneAdapter
     const { recipientNumber } = this.decodeThreadId(threadId);
     const text = this.formatConverter.renderPostable(message);
 
-    const requestBody: Record<string, unknown> = {
-      agent_id: this.agentId,
-      to_number: recipientNumber,
-      body: text.slice(0, SMS_MAX_LENGTH),
-    };
-
     const mediaUrls: string[] = [];
     if (typeof message === "object" && message !== null && "attachments" in message) {
       const attachments = (message as { attachments?: Attachment[] })
@@ -281,22 +275,34 @@ export class AgentPhoneAdapter
       }
     }
 
-    if (mediaUrls.length === 1) {
-      requestBody.media_url = mediaUrls[0];
-    } else if (mediaUrls.length > 1) {
-      requestBody.media_urls = mediaUrls;
+    // One request at a time, so the parts are sent in order. Media goes with the first.
+    const results: AgentPhoneSendMessageResponse[] = [];
+    for (const [index, body] of splitMessage(text).entries()) {
+      const requestBody: Record<string, unknown> = {
+        agent_id: this.agentId,
+        to_number: recipientNumber,
+        body,
+      };
+      if (index === 0 && mediaUrls.length === 1) {
+        requestBody.media_url = mediaUrls[0];
+      } else if (index === 0 && mediaUrls.length > 1) {
+        requestBody.media_urls = mediaUrls;
+      }
+
+      const response = await this.apiFetch("/v1/messages", {
+        method: "POST",
+        body: JSON.stringify(requestBody),
+      });
+
+      if (!response.ok) {
+        await this.handleApiError(response);
+      }
+
+      results.push((await response.json()) as AgentPhoneSendMessageResponse);
     }
 
-    const response = await this.apiFetch("/v1/messages", {
-      method: "POST",
-      body: JSON.stringify(requestBody),
-    });
-
-    if (!response.ok) {
-      await this.handleApiError(response);
-    }
-
-    const result = (await response.json()) as AgentPhoneSendMessageResponse;
+    // As in the Chat SDK WhatsApp adapter, a split message is known by its last part.
+    const result = results[results.length - 1]!;
 
     return {
       id: result.id,
@@ -310,7 +316,7 @@ export class AgentPhoneAdapter
         contact: null,
         message: text,
         mediaUrl: null,
-        mediaUrls: result.media_urls,
+        mediaUrls: results.flatMap((r) => r.media_urls ?? []),
         direction: "outbound",
         receivedAt: new Date().toISOString(),
       },
